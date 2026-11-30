@@ -20,6 +20,7 @@ uvx \
   --with flask==3.1.0 \
   --with werkzeug==3.1.3 \
   --with markupsafe==2.1.5 \
+  --with cvss==3.6 \
   pytest --ctrf /logs/verifier/ctrf.json /tests/test_outputs.py -rA
 pytest_status=$?
 
