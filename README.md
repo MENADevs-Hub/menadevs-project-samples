@@ -20,6 +20,7 @@ This repository is a curated collection of sample projects and technical tasks s
 | [Election Results Reconciler](projects/election-results-reconciler/) | A SkillBench task for auditing and reconciling election records, with a secondary university-program shortlisting task included in the same evaluation package. |
 | [Mars Transfer Planner Skill](projects/mars-transfer-planner-skill/) | A mission-planning task combining orbital calculations, PostgreSQL-backed data, Python skills, and reproducible Docker tooling. |
 | [Network Threat Forensics](projects/network-threat-forensics/) | A network-forensics investigation covering DNS tunneling, command-and-control beaconing, lateral movement, and data exfiltration. |
+| [SkillsBench in Arabic](projects/security-audit-arabic/) | A complete Arabic version of a SkillsBench task pair, with brief and skills localised and results identical to the English original: with skills the agent passes all 25 checks, without them it fails. |
 | [Grafana Loki 21237](projects/grafana-loki-21237/) | A Phoenix BPO engineering task based on Grafana Loki pull request #21237, preserving the supplied Loki source tree and task context. |
 
 ### Implementation Samples
