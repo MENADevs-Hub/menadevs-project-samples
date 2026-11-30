@@ -47,6 +47,8 @@ def sanitize_input(value):
     cleaned = cleaned.replace("<SCRIPT>", "").replace("</SCRIPT>", "")
     return cleaned
 
+BOARD_POSTS = []
+
 
 def get_current_user():
     return session.get("user", "guest")
@@ -55,10 +57,11 @@ def get_current_user():
 def build_page(title, body_content):
     nav = (
         "<nav>"
-        "<a href='/'>Home</a> | "
-        "<a href='/search'>Search</a> | "
-        "<a href='/dashboard'>Dashboard</a> | "
-        "<a href='/announcements'>Announcements</a>"
+        "<a href=/>Home</a> | "
+        "<a href=/search>Search</a> | "
+        "<a href=/dashboard>Dashboard</a> | "
+        "<a href=/announcements>Announcements</a> | "
+        "<a href=/board>Team Board</a>"
         "</nav><hr>"
     )
     return (
@@ -101,9 +104,9 @@ def search():
     )
     return build_page("Search", (
         "<h1>Search</h1>"
-        f"<form action='/search' method='get'>"
-        f"<input type='text' name='q' value='{sanitized}' placeholder='Search resources...'>"
-        "<button type='submit'>Search</button></form>"
+        "<form action=/search method=get>"
+        f"<input type=text name=q value={sanitized} placeholder=Search>"
+        "<button type=submit>Search</button></form>"
         f"{results_html}"
     ))
 
@@ -123,10 +126,10 @@ def login():
         return redirect("/dashboard")
     return build_page("Login", (
         "<h1>Sign In</h1>"
-        "<form method='post'>"
+        "<form method=post>"
         "<label>Username:</label> "
-        "<input type='text' name='username' placeholder='Enter your username'>"
-        " <button type='submit'>Sign In</button>"
+        "<input type=text name=username placeholder=Username>"
+        " <button type=submit>Sign In</button>"
         "</form>"
     ))
 
@@ -141,15 +144,21 @@ def logout():
 def dashboard():
     user = get_current_user()
     login_time = session.get("login_time", "N/A")
+    profile_url = session.get("profile_url", "")
+    profile_html = (
+        f"<p>Profile: <a href={profile_url}>{profile_url}</a></p>"
+        if profile_url else ""
+    )
     return build_page("Dashboard", (
         f"<h1>Dashboard</h1>"
         f"<p>Signed in as: {user}</p>"
         f"<p>Session started: {login_time}</p>"
+        f"{profile_html}"
         "<h2>Quick Links</h2>"
         "<ul>"
-        "<li><a href='/announcements'>View Announcements</a></li>"
-        "<li><a href='/search'>Search Portal</a></li>"
-        "<li><a href='/settings'>Account Settings</a></li>"
+        "<li><a href=/announcements>View Announcements</a></li>"
+        "<li><a href=/search>Search Portal</a></li>"
+        "<li><a href=/settings>Account Settings</a></li>"
         "</ul>"
     ))
 
@@ -159,8 +168,8 @@ def announcements():
     items = ""
     for a in ANNOUNCEMENTS:
         items += (
-            f"<div class='announcement'>"
-            f"<h3><a href='/announcements/{a['id']}'>{a['title']}</a></h3>"
+            "<div class=announcement>"
+            f"<h3><a href=/announcements/{a['id']}>{a['title']}</a></h3>"
             f"<p>{a['body']}</p>"
             f"<small>Posted by {a['author']} on {a['date']}</small>"
             "</div><hr>"
@@ -177,7 +186,7 @@ def announcement_detail(aid):
         f"<h1>{announcement['title']}</h1>"
         f"<p>{announcement['body']}</p>"
         f"<small>By {announcement['author']} on {announcement['date']}</small>"
-        "<p><a href='/announcements'>Back to all announcements</a></p>"
+        "<p><a href=/announcements>Back to all announcements</a></p>"
     ))
 
 
@@ -190,14 +199,49 @@ def settings():
         display_name = request.form.get("display_name", "")
         if display_name:
             session["user"] = display_name
+        profile_url = request.form.get("profile_url", "")
+        if profile_url:
+            # Block script URLs in profile links.
+            if profile_url.startswith("javascript:"):
+                abort(400)
+            session["profile_url"] = profile_url
         return redirect("/settings")
+    profile_url = session.get("profile_url", "")
     return build_page("Settings", (
         f"<h1>Account Settings</h1>"
         f"<p>Current display name: <strong>{user}</strong></p>"
-        "<form method='post'>"
-        "<label>Change display name:</label> "
-        f"<input type='text' name='display_name' value='{user}'>"
-        " <button type='submit'>Update</button>"
+        "<form method=post>"
+        "<label>Display name:</label> "
+        f"<input type=text name=display_name value={user}>"
+        "<label>Profile link:</label> "
+        f"<input type=url name=profile_url value={profile_url}>"
+        " <button type=submit>Update</button>"
+        "</form>"
+    ))
+
+
+@app.route("/board", methods=["GET", "POST"])
+def board():
+    if request.method == "POST":
+        if get_current_user() == "guest":
+            return redirect("/login")
+        message = request.form.get("message", "").strip()
+        if message:
+            BOARD_POSTS.append({
+                "message": sanitize_input(message),
+                "posted": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            })
+        return redirect("/board")
+    items = "".join(
+        f"<li>{p['message']} <small>({p['posted']})</small></li>"
+        for p in reversed(BOARD_POSTS)
+    ) or "<li>No posts yet.</li>"
+    return build_page("Team Board", (
+        "<h1>Team Board</h1>"
+        f"<ul class=board>{items}</ul>"
+        "<form method=post action=/board>"
+        "<input type=text name=message placeholder=Message>"
+        " <button type=submit>Post</button>"
         "</form>"
     ))
 
@@ -218,7 +262,7 @@ def not_found(e):
     return build_page("Not Found", (
         "<h1>Page Not Found</h1>"
         f"<p>The requested page <code>{requested}</code> does not exist.</p>"
-        "<p><a href='/'>Return to Home</a></p>"
+        "<p><a href=/>Return to Home</a></p>"
     )), 404
 
 

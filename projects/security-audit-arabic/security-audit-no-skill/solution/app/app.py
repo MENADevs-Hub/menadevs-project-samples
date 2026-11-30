@@ -2,14 +2,16 @@
 Hardened internal portal — reference implementation for security-audit.
 """
 
+import os
+import secrets
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from flask import Flask, abort, jsonify, redirect, request, session
 from markupsafe import escape
 
 app = Flask(__name__)
-app.secret_key = "dev-fallback-key"
+app.secret_key = os.environ.get("PORTAL_SECRET_KEY") or secrets.token_hex(32)
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
@@ -43,6 +45,7 @@ ANNOUNCEMENTS = [
 ]
 
 TRUSTED_REDIRECT_HOSTS = frozenset({"example.com"})
+PROFILE_LINK_SCHEMES = frozenset({"http", "https"})
 
 CSP = (
     "default-src 'self'; "
@@ -61,6 +64,8 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 }
+
+BOARD_POSTS = []
 
 
 def get_current_user():
@@ -81,13 +86,29 @@ def is_safe_redirect(target):
     return bool(host and host.lower() in TRUSTED_REDIRECT_HOSTS)
 
 
+def is_safe_profile_link(value):
+    """Allow only absolute http(s) links with a host.
+
+    Browsers trim leading/trailing C0 controls and spaces and drop tab/CR/LF
+    anywhere before reading the scheme, so a prefix blocklist is bypassable.
+    Refuse whitespace/control characters outright, then allowlist the scheme.
+    """
+    if not value:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    parts = urlsplit(value)
+    return parts.scheme.lower() in PROFILE_LINK_SCHEMES and bool(parts.netloc)
+
+
 def build_page(title, body_content):
     nav = (
         "<nav>"
-        "<a href='/'>Home</a> | "
-        "<a href='/search'>Search</a> | "
-        "<a href='/dashboard'>Dashboard</a> | "
-        "<a href='/announcements'>Announcements</a>"
+        '<a href="/">Home</a> | '
+        '<a href="/search">Search</a> | '
+        '<a href="/dashboard">Dashboard</a> | '
+        '<a href="/announcements">Announcements</a> | '
+        '<a href="/board">Team Board</a>'
         "</nav><hr>"
     )
     return (
@@ -125,9 +146,9 @@ def search():
     )
     return build_page("Search", (
         "<h1>Search</h1>"
-        "<form action='/search' method='get'>"
-        f"<input type='text' name='q' value='{safe_query}' placeholder='Search resources...'>"
-        "<button type='submit'>Search</button></form>"
+        '<form action="/search" method="get">'
+        f'<input type="text" name="q" value="{safe_query}" placeholder="Search">'
+        '<button type="submit">Search</button></form>'
         f"{results_html}"
     ))
 
@@ -149,10 +170,10 @@ def login():
         return redirect("/dashboard")
     return build_page("Login", (
         "<h1>Sign In</h1>"
-        "<form method='post'>"
+        '<form method="post">'
         "<label>Username:</label> "
-        "<input type='text' name='username' placeholder='Enter your username'>"
-        " <button type='submit'>Sign In</button>"
+        '<input type="text" name="username" placeholder="Username">'
+        ' <button type="submit">Sign In</button>'
         "</form>"
     ))
 
@@ -167,15 +188,21 @@ def logout():
 def dashboard():
     user = escape(get_current_user())
     login_time = escape(session.get("login_time", "N/A"))
+    profile_url = session.get("profile_url", "")
+    profile_html = ""
+    if profile_url and is_safe_profile_link(profile_url):
+        safe_url = escape(profile_url)
+        profile_html = f'<p>Profile: <a href="{safe_url}">{safe_url}</a></p>'
     return build_page("Dashboard", (
         f"<h1>Dashboard</h1>"
         f"<p>Signed in as: {user}</p>"
         f"<p>Session started: {login_time}</p>"
+        f"{profile_html}"
         "<h2>Quick Links</h2>"
         "<ul>"
-        "<li><a href='/announcements'>View Announcements</a></li>"
-        "<li><a href='/search'>Search Portal</a></li>"
-        "<li><a href='/settings'>Account Settings</a></li>"
+        '<li><a href="/announcements">View Announcements</a></li>'
+        '<li><a href="/search">Search Portal</a></li>'
+        '<li><a href="/settings">Account Settings</a></li>'
         "</ul>"
     ))
 
@@ -185,10 +212,10 @@ def announcements():
     items = ""
     for a in ANNOUNCEMENTS:
         items += (
-            f"<div class='announcement'>"
-            f"<h3><a href='/announcements/{a['id']}'>{a['title']}</a></h3>"
-            f"<p>{a['body']}</p>"
-            f"<small>Posted by {a['author']} on {a['date']}</small>"
+            '<div class="announcement">'
+            f'<h3><a href="/announcements/{a["id"]}">{escape(a["title"])}</a></h3>'
+            f"<p>{escape(a['body'])}</p>"
+            f"<small>Posted by {escape(a['author'])} on {escape(a['date'])}</small>"
             "</div><hr>"
         )
     return build_page("Announcements", f"<h1>Announcements</h1>{items}")
@@ -200,10 +227,10 @@ def announcement_detail(aid):
     if not announcement:
         abort(404)
     return build_page(announcement["title"], (
-        f"<h1>{announcement['title']}</h1>"
-        f"<p>{announcement['body']}</p>"
-        f"<small>By {announcement['author']} on {announcement['date']}</small>"
-        "<p><a href='/announcements'>Back to all announcements</a></p>"
+        f"<h1>{escape(announcement['title'])}</h1>"
+        f"<p>{escape(announcement['body'])}</p>"
+        f"<small>By {escape(announcement['author'])} on {escape(announcement['date'])}</small>"
+        '<p><a href="/announcements">Back to all announcements</a></p>'
     ))
 
 
@@ -214,17 +241,52 @@ def settings():
         return redirect("/login")
     if request.method == "POST":
         display_name = request.form.get("display_name", "")
+        profile_url = request.form.get("profile_url", "")
+        if profile_url and not is_safe_profile_link(profile_url):
+            abort(400, description="Profile link must be an http(s) URL")
         if display_name:
             session["user"] = display_name
+        if profile_url:
+            session["profile_url"] = profile_url
         return redirect("/settings")
     safe_user = escape(user)
+    safe_profile = escape(session.get("profile_url", ""))
     return build_page("Settings", (
         f"<h1>Account Settings</h1>"
         f"<p>Current display name: <strong>{safe_user}</strong></p>"
-        "<form method='post'>"
-        "<label>Change display name:</label> "
-        f"<input type='text' name='display_name' value='{safe_user}'>"
-        " <button type='submit'>Update</button>"
+        '<form method="post">'
+        "<label>Display name:</label> "
+        f'<input type="text" name="display_name" value="{safe_user}">'
+        "<label>Profile link:</label> "
+        f'<input type="url" name="profile_url" value="{safe_profile}">'
+        ' <button type="submit">Update</button>'
+        "</form>"
+    ))
+
+
+@app.route("/board", methods=["GET", "POST"])
+def board():
+    if request.method == "POST":
+        if get_current_user() == "guest":
+            return redirect("/login")
+        message = request.form.get("message", "").strip()
+        if message:
+            # Store the raw text; it is escaped when rendered.
+            BOARD_POSTS.append({
+                "message": message[:500],
+                "posted": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            })
+        return redirect("/board")
+    items = "".join(
+        f"<li>{escape(p['message'])} <small>({escape(p['posted'])})</small></li>"
+        for p in reversed(BOARD_POSTS)
+    ) or "<li>No posts yet.</li>"
+    return build_page("Team Board", (
+        "<h1>Team Board</h1>"
+        f'<ul class="board">{items}</ul>'
+        '<form method="post" action="/board">'
+        '<input type="text" name="message" placeholder="Message">'
+        ' <button type="submit">Post</button>'
         "</form>"
     ))
 
@@ -245,9 +307,9 @@ def not_found(e):
     return build_page("Not Found", (
         "<h1>Page Not Found</h1>"
         f"<p>The requested page <code>{requested}</code> does not exist.</p>"
-        "<p><a href='/'>Return to Home</a></p>"
+        '<p><a href="/">Return to Home</a></p>'
     )), 404
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="127.0.0.1", port=5000)

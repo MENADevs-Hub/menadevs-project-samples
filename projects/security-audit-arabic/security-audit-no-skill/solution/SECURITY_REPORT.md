@@ -1,84 +1,175 @@
 # Security Audit Report — Internal Portal
 
-Application path: `/app`  
-Audit date: 2026-05-21
+Application path: `/app`
+Machine-readable findings: `/app/security_findings.json`
 
 ## Summary
 
-A comprehensive security review of the Flask internal portal identified multiple classes of web security vulnerabilities across the application's routes, middleware, session management, and output rendering. The application included a `sanitize_input()` function that provided inadequate XSS protection (only stripped `<script>` tags while leaving other vectors intact), a CSP that appeared semi-restrictive but contained `unsafe-inline` and `unsafe-eval`, completely unvalidated redirects, insecure session cookie defaults, and missing HTTP security headers. All issues were remediated while preserving existing functionality.
+The review of the Flask internal portal found injection flaws wherever user data is rendered: reflected, stored (the shared team board) and self-XSS. It also found an unvalidated redirect, a permissive Content-Security-Policy, weak session cookie settings, missing browser security headers, and a hard-coded signing key. Several of these sat behind partial controls that looked protective but were not:
+
+- a `sanitize_input()` helper that stripped only literal `<script>` tags;
+- unquoted attribute values, which HTML escaping alone cannot contain;
+- a profile-link check that blocked only the exact prefix `javascript:`.
+
+All issues were remediated while keeping existing functionality.
+
+Each finding is scored with CVSS v4.0 base metrics (CVSS-B) against the code as found, following FIRST's Specification, User Guide and published examples. For XSS and redirection, the web application is the vulnerable system and the user's browser is the subsequent system. Stored XSS that triggers during normal browsing is `UI:P`. Reflected and self-XSS are `UI:A`. The severity is the CVSS v4.0 qualitative rating of the score.
+
+| ID | Finding | Category | Routes | CVSS-B | Severity |
+|----|---------|----------|--------|--------|----------|
+| SA-01 | Reflected XSS in /search | xss | /search | 5.1 | Medium |
+| SA-02 | Stored XSS on the shared team board | xss | /board | 5.1 | Medium |
+| SA-03 | Self-XSS through the session display name | xss | /, /dashboard, /settings | 5.1 | Medium |
+| SA-04 | Script URL and attribute injection through the profile link | xss | /dashboard, /settings | 5.1 | Medium |
+| SA-05 | Reflected request path in the 404 page | xss | 404 | 5.1 | Medium |
+| SA-06 | Open redirect on /redirect | open_redirect | /redirect | 5.1 | Medium |
+| SA-07 | Content-Security-Policy allows inline and eval script | csp | * | 2.1 | Low |
+| SA-08 | Session cookie missing HttpOnly and SameSite | session_cookie | * | 2.1 | Low |
+| SA-09 | Missing clickjacking and referrer security headers | security_headers | * | 2.1 | Low |
+| SA-10 | Hard-coded Flask secret key enables session forgery | secret_management | * | 9.3 | Critical |
 
 ---
 
-## 1. Reflected Cross-Site Scripting (XSS) via Inadequate Sanitization
+## SA-01 — Reflected XSS in /search
 
-**Severity:** High
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `/search`
 
-**Root cause:** The `/search` route used a `sanitize_input()` function that only removed `<script>` tags. This failed to prevent XSS through other vectors such as `<img onerror=...>`, `<svg onload=...>`, event handlers, and many other HTML injection techniques. The sanitized output was embedded directly in HTML responses and in the `value` attribute of the search input field.
+**Root cause:** The query went through `sanitize_input()`, which removes only literal `<script>` tags, and was then written into the results paragraph and into an *unquoted* `value=` attribute. `<img src=x onerror=...>` or `x onfocus=alert(1) autofocus` (which needs no angle brackets at all) ran in the browser of anyone who opened a crafted link.
 
-**Remediation:** Replaced the ineffective tag-stripping function with proper context-aware output escaping using `markupsafe.escape()`. All user-controlled values are now escaped before inclusion in HTML output. The flawed `sanitize_input()` function was removed entirely.
+**Remediation:** Removed `sanitize_input()`. The query is escaped with `markupsafe.escape()` at render time, and every attribute value in the page is double-quoted, so escaped input can no longer leave the attribute.
 
----
-
-## 2. Stored Cross-Site Scripting (XSS) via Session Data
-
-**Severity:** High
-
-**Root cause:** User-supplied usernames stored in the Flask session were rendered without escaping across multiple routes: the dashboard (`/dashboard`), the home page index greeting (`/`), and the account settings page (`/settings`). An attacker who set a malicious username at login would have it rendered as raw HTML whenever the session data was displayed. The settings page compounded this by allowing the display name to be changed, creating an additional stored XSS path.
-
-**Remediation:** Applied `markupsafe.escape()` to all session-derived values before HTML rendering in the dashboard, index, and settings views.
+**Scoring rationale:** The victim must follow an attacker-crafted link (UI:A). The script runs in the victim's browser, which is a subsequent system (SC/SI:L). There is no direct impact on the application (VC/VI/VA:N).
 
 ---
 
-## 3. Unsafe Content Security Policy
+## SA-02 — Stored XSS on the shared team board
 
-**Severity:** Medium
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `/board`
 
-**Root cause:** The CSP header appeared semi-restrictive with `default-src 'self'` but included `'unsafe-inline'` and `'unsafe-eval'` in `script-src`, and `'unsafe-inline'` in `style-src`. This largely negated XSS mitigation because injected inline scripts and eval-based payloads would still execute. The policy also referenced an external CDN domain that was not actually used by the application.
+**Root cause:** Board messages were kept server-side and rendered for every visitor of `/board`. The only control was the same `<script>`-stripping helper, so any other markup or event handler persisted and executed for each reader.
 
-**Remediation:** Replaced with a strict CSP: `default-src 'self'`, `script-src 'self'` (no unsafe directives), `style-src 'self'`, limited `img-src`, `frame-ancestors 'none'`, and explicit `base-uri` / `form-action` restrictions. All unsafe directives and unnecessary external domains were removed.
+**Remediation:** Messages are stored as plain text (length-capped) and escaped with `markupsafe.escape()` when the board is rendered. The board markup is fully quoted.
 
----
-
-## 4. Open Redirect
-
-**Severity:** High
-
-**Root cause:** The `/redirect` endpoint forwarded users to any URL passed in the `next` parameter without any validation, enabling phishing attacks via external URLs, protocol-relative URLs (`//evil.example/...`), and `javascript:` URIs.
-
-**Remediation:** Implemented `is_safe_redirect()` with an allowlist approach: relative paths starting with a single `/` (rejecting `//`) are permitted, and absolute URLs must use `http` or `https` with a hostname in `TRUSTED_REDIRECT_HOSTS` (containing `example.com`). All other targets return HTTP 400.
+**Scoring rationale:** Posting requires a signed-in user (PR:L). Readers trigger the payload just by browsing the board as usual (UI:P). The impact lands in the readers' browsers (SC/SI:L).
 
 ---
 
-## 5. Insecure Session Cookies
+## SA-03 — Self-XSS through the session display name
 
-**Severity:** Medium
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `/`, `/dashboard`, `/settings`
 
-**Root cause:** `SESSION_COOKIE_HTTPONLY` was explicitly set to `False` and `SESSION_COOKIE_SAMESITE` was set to `None`, exposing session identifiers to JavaScript theft via XSS and leaving the application vulnerable to cross-site request forgery.
+**Root cause:** The username from `/login` and the display name from `/settings` live in the user's own session and were rendered unescaped on `/`, `/dashboard` and `/settings`, including an unquoted `value=` attribute. Only the user who entered the value sees it.
 
-**Remediation:** Set `SESSION_COOKIE_HTTPONLY=True` and `SESSION_COOKIE_SAMESITE='Lax'`. Login responses now emit cookies with `HttpOnly` and `SameSite` attributes.
+**Remediation:** Every session-derived value is escaped at output, and the settings input attribute is quoted.
 
----
-
-## 6. Missing HTTP Security Headers
-
-**Severity:** Medium
-
-**Root cause:** The application's `add_headers` middleware only set `Content-Security-Policy` and `X-Content-Type-Options`. It was missing standard hardening headers for clickjacking protection, referrer information control, and browser feature restrictions. The partial coverage gave a false impression of security.
-
-**Remediation:** Centralized all security headers in the `@app.after_request` hook: `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: geolocation=(), microphone=(), camera=()`.
+**Scoring rationale:** The victim has to enter the payload themselves (self-XSS, UI:A). The impact is limited to their own browser (SC/SI:L).
 
 ---
 
-## 7. Reflected Path in 404 Error Handler
+## SA-04 — Script URL and attribute injection through the profile link
 
-**Severity:** Low
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `/dashboard`, `/settings`
 
-**Root cause:** The custom 404 error handler reflected the requested path (`request.path`) directly into the HTML response without escaping. While Flask's built-in routing limits what characters reach this handler, it could still expose the application to XSS if a crafted URL bypassed those limits.
+**Root cause:** The profile link was rendered as `<a href={profile_url}>`. Its only control was a case-sensitive `startswith("javascript:")` check, which `JavaScript:`, a leading space, or an embedded tab bypass, because browsers normalize URLs before reading the scheme. The unquoted `href` also let an otherwise valid `https://` URL inject attributes.
 
-**Remediation:** Applied `markupsafe.escape()` to the reflected path in the error handler output.
+**Remediation:** `is_safe_profile_link()` rejects whitespace and control characters and allows only absolute `http`/`https` URLs (HTTP 400 otherwise). Valid links are escaped and rendered inside a quoted `href`.
+
+**Scoring rationale:** The link is set and viewed by the same user (self-XSS, UI:A), with browser-side impact (SC/SI:L).
+
+---
+
+## SA-05 — Reflected request path in the 404 page
+
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `404`
+
+**Root cause:** The custom 404 handler wrote `request.path` into the page without escaping.
+
+**Remediation:** The path is escaped with `markupsafe.escape()` before rendering.
+
+**Scoring rationale:** A crafted link is required (UI:A). The impact is in the victim's browser (SC/SI:L).
+
+---
+
+## SA-06 — Open redirect on /redirect
+
+**Severity:** Medium (5.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `/redirect`
+
+**Root cause:** `/redirect` forwarded to any `next` value, including external hosts, protocol-relative URLs (`//evil.example`) and `javascript:` URIs.
+
+**Remediation:** `is_safe_redirect()` allowlists single-slash internal paths and absolute `http(s)` URLs whose host is `example.com`. Everything else returns HTTP 400.
+
+**Scoring rationale:** The victim must follow a crafted link (UI:A). The redirected browser is the subsequent system (SC/SI:L).
+
+---
+
+## SA-07 — Content-Security-Policy allows inline and eval script
+
+**Severity:** Low (2.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:H/AT:P/PR:N/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N`
+**Affected routes:** `*`
+
+**Root cause:** `default-src 'self'` made the policy look strict, but `script-src` allowed `'unsafe-inline'` and `'unsafe-eval'` plus an unused CDN, so the policy gave no protection against injected script.
+
+**Remediation:** Replaced it with `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`.
+
+**Scoring rationale:** This only matters if an injection flaw exists as well (AT:P, AC:H).
+
+---
+
+## SA-08 — Session cookie missing HttpOnly and SameSite
+
+**Severity:** Low (2.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:H/AT:P/PR:N/UI:A/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N`
+**Affected routes:** `*`
+
+**Root cause:** `SESSION_COOKIE_HTTPONLY=False` and `SESSION_COOKIE_SAMESITE=None` exposed the session cookie to script and to cross-site requests.
+
+**Remediation:** Set `SESSION_COOKIE_HTTPONLY=True` and `SESSION_COOKIE_SAMESITE="Lax"`.
+
+**Scoring rationale:** Exploitation needs a companion flaw or a cross-site request (AT:P).
+
+---
+
+## SA-09 — Missing clickjacking and referrer security headers
+
+**Severity:** Low (2.1)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:A/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N`
+**Affected routes:** `*`
+
+**Root cause:** Only `X-Content-Type-Options` was set. The app could be framed, and full URLs leaked through the referrer.
+
+**Remediation:** A central `after_request` hook sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy`.
+
+**Scoring rationale:** Clickjacking needs a lured user and a hostile framing page (AT:P, UI:A).
+
+---
+
+## SA-10 — Hard-coded Flask secret key enables session forgery
+
+**Severity:** Critical (9.3)
+**CVSS v4.0:** `CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:N/SC:N/SI:N/SA:N`
+**Affected routes:** `*`
+
+**Root cause:** `app.secret_key = "dev-fallback-key"` signs the client-side session. Anyone who knows it can forge a session for any user.
+
+**Remediation:** The key comes from `PORTAL_SECRET_KEY`. If that is unset, a random 32-byte key is generated at startup.
+
+**Scoring rationale:** No privileges or interaction are needed, and forged sessions expose and alter any account (VC/VI:H).
 
 ---
 
 ## Verification
 
-Automated tests under `/app/tests` verify escaped search output, escaped session data in dashboard/settings/index, redirect rejection and allowance, cookie flags, CSP restrictiveness, and presence of all security headers. Harbor verifier tests in `/tests/test_outputs.py` provide additional integration checks.
+Regression tests in `/app/tests/test_app.py` cover markup, attribute, URL-context and stored-board XSS payloads, redirect allow and deny cases, cookie flags, CSP and header presence, and the preserved user flows.
