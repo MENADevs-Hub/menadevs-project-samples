@@ -1,173 +1,193 @@
-<p align="center"><img src="docs/sources/logo_and_name.png" alt="Loki Logo"></p>
+<div align="center">
 
-<a href="https://github.com/grafana/loki/actions/workflows/check.yml"><img src="https://github.com/grafana/loki/actions/workflows/check.yml/badge.svg" alt="Check" /></a>
-<a href="https://goreportcard.com/report/github.com/grafana/loki"><img src="https://goreportcard.com/badge/github.com/grafana/loki" alt="Go Report Card" /></a>
-<a href="https://slack.grafana.com/"><img src="https://img.shields.io/badge/join%20slack-%23loki-brightgreen.svg" alt="Slack" /></a>
-[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/loki.svg)](https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:loki)
+# Grafana Loki · PR #21237
 
-# Loki: like Prometheus, but for logs.
+### A real-world Go engineering task: the bloom gateway drops chunks that hold a single log line
 
-Loki is a horizontally-scalable, highly-available, multi-tenant log aggregation system inspired by [Prometheus](https://prometheus.io/).
-It is designed to be very cost effective and easy to operate.
-It does not index the contents of the logs, but rather a set of labels for each log stream.
+**Production codebase. Pinned commit. Defect reproduced and fix verified.**
 
-Compared to other log aggregation systems, Loki:
+**MENADevs** · Engineering Tasks · December 2026
 
-- does not do full text indexing on logs. By storing compressed, unstructured logs and only indexing metadata, Loki is simpler to operate and cheaper to run.
-- indexes and groups log streams using the same labels you’re already using with Prometheus, enabling you to seamlessly switch between metrics and logs using the same labels that you’re already using with Prometheus.
-- is an especially good fit for storing [Kubernetes](https://kubernetes.io/) Pod logs. Metadata such as Pod labels is automatically scraped and indexed.
-- has native support in Grafana (needs Grafana v6.0).
+[Overview](#overview) · [The defect](#1-the-defect) · [The fix](#2-the-reference-fix) · [The task](#3-the-task) · [Verification](#4-verification) · [Working with the snapshot](#5-working-with-the-snapshot) · [Layout](#6-repository-layout)
 
-A Loki-based logging stack consists of 3 components:
+</div>
 
-- [Alloy](https://github.com/grafana/alloy) is agent, responsible for gathering logs and sending them to Loki.
-- [Loki](https://github.com/grafana/loki) is the main service, responsible for storing logs and processing queries.
-- [Grafana](https://github.com/grafana/grafana) for querying and displaying the logs.
+---
 
-**Note that Alloy replaced Promtail in the stack, because Promtail is considered to be feature complete, and future development for logs collection will be in [Grafana Alloy](https://github.com/grafana/alloy).**
+<table align="center">
+  <tr>
+    <td align="center" width="220"><h1>23k</h1><b>files in the snapshot</b><br><sub>the full Loki source tree</sub></td>
+    <td align="center" width="220"><h1>Go 1.25</h1><b>language</b><br><sub>module grafana/loki/v3</sub></td>
+    <td align="center" width="220"><h1>1 file</h1><b>holds the defect</b><br><sub>pkg/bloomgateway</sub></td>
+    <td align="center" width="220"><h1>Fail → Pass</h1><b>regression test</b><br><sub>before and after the fix</sub></td>
+  </tr>
+</table>
 
-Loki is like Prometheus, but for logs: we prefer a multidimensional label-based approach to indexing, and want a single-binary, easy to operate system with no dependencies.
-Loki differs from Prometheus by focusing on logs instead of metrics, and delivering logs via push, instead of pull.
+## Overview
 
-## Getting started
+[Grafana Loki](https://github.com/grafana/loki) is a widely used open-source log aggregation system. This task is built from a real production bug that the Loki team fixed in [pull request #21237](https://github.com/grafana/loki/pull/21237), merged on 24 March 2026 after a customer escalation.
 
-* [Installing Loki](https://grafana.com/docs/loki/latest/installation/)
-* [Installing Alloy](https://grafana.com/docs/loki/latest/send-data/alloy/)
-* [Getting Started](https://grafana.com/docs/loki/latest/get-started/)
+The folder holds Loki's complete source tree at commit [`26c9810`](https://github.com/grafana/loki/commit/26c9810354b09c183c129fd89d6e0a5d87c84b93), the parent of that fix, so the defect is still present. The task metadata sits in [`.phoenix/metadata.json`](.phoenix/metadata.json). An engineer or an AI coding agent has to find the defect in a large, unfamiliar codebase and fix it without breaking existing behaviour.
 
-### ⚠️ Helm Chart Migration
-Effective March 16, 2026, the Grafana Loki Helm chart will be forked to a new repository [grafana-community/helm-charts](https://github.com/grafana-community/helm-charts).  The chart in the Loki repository will continue to be maintained for GEL users only.  See [#20705](https://github.com/grafana/loki/issues/20705) for details.
+The task tests the skills that real maintenance work needs: tracing a query across several services, reasoning about edge cases in time ranges, and making a minimal, correct change in production code.
 
-## Upgrading
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/query-path-dark.svg">
+  <img src="assets/query-path-light.svg" width="860" alt="Loki read path: a query goes to the index gateway, which finds the chunk refs, then to the bloom gateway's FilterChunkRefs, then to the querier. When only one chunk is in range and it holds one log line, the request has From equal to Through. Before the fix, a guard returned an empty response before blooms were checked, so the chunk was dropped. After the fix, the guard is removed, blooms are evaluated and the chunk is returned. The bug needs all three conditions: the range covers a single chunk, the chunk holds a single log line, and bloom filters are enabled for the tenant.">
+</picture>
+</p>
 
-* [Upgrading Loki](https://grafana.com/docs/loki/latest/upgrading/)
+<p align="center"><b>Figure 1.</b> Where the defect sits in Loki's read path, and what the fix changes.</p>
 
-## Documentation
+---
 
-* [Latest release](https://grafana.com/docs/loki/latest/)
-* [Upcoming release](https://grafana.com/docs/loki/next/), at the tip of the main branch
+## 1. The defect
 
-Commonly used sections:
+Loki stores logs in compressed *chunks*. Each chunk reference records the timestamp of its first and last line, `From` and `Through`. When bloom filters are enabled, the index gateway asks the bloom gateway to remove chunks that cannot match the query before the querier reads them.
 
-- [API documentation](https://grafana.com/docs/loki/latest/api/) for getting logs into Loki.
-- [Labels](https://grafana.com/docs/loki/latest/getting-started/labels/)
-- [Operations](https://grafana.com/docs/loki/latest/operations/)
-- [Promtail](https://grafana.com/docs/loki/latest/clients/promtail/) is an agent which tails log files and pushes them to Loki.
-- [Pipelines](https://grafana.com/docs/loki/latest/clients/promtail/pipelines/) details the log processing pipeline.
-- [Docker Driver Client](https://grafana.com/docs/loki/latest/clients/docker-driver/) is a Docker plugin to send logs directly to Loki from Docker containers.
-- [LogCLI](https://grafana.com/docs/loki/latest/query/logcli/) provides a command-line interface for querying logs.
-- [Loki Canary](https://grafana.com/docs/loki/latest/operations/loki-canary/) monitors your Loki installation for missing logs.
-- [Troubleshooting](https://grafana.com/docs/loki/latest/operations/troubleshooting/) presents help dealing with error messages.
-- [Loki in Grafana](https://grafana.com/docs/loki/latest/operations/grafana/) describes how to set up a Loki datasource in Grafana.
+The bloom gateway's `FilterChunkRefs` began with a guard: if the request's start time equals its end time, return an empty response. That looks like a harmless shortcut, but a chunk that holds a **single log line** has `From == Through`. When a query's time range covers only that one chunk, the request the index gateway sends has the same start and end, and the guard silently drops the chunk.
 
-## Getting Help
+The bug needs three conditions at once, which is why it surfaced only in a customer escalation:
 
-If you have any questions or feedback regarding Loki:
+1. The query's time range covers a single chunk. This happens with a narrow range on the frontend, or with a one-hour split on the querier.
+2. That chunk holds exactly one log line.
+3. Bloom filters are enabled for the tenant.
 
-- Search existing thread in the Grafana Labs community forum for Loki: [https://community.grafana.com](https://community.grafana.com/c/grafana-loki/)
-- Ask a question on the Loki Slack channel. To invite yourself to the Grafana Slack, visit [https://slack.grafana.com/](https://slack.grafana.com/) and join the #loki channel.
-- [File an issue](https://github.com/grafana/loki/issues/new) for bugs, issues and feature suggestions.
-- Send an email to [lokiproject@googlegroups.com](mailto:lokiproject@googlegroups.com), or use the [web interface](https://groups.google.com/forum/#!forum/lokiproject).
-- UI issues should be filed directly in [Grafana](https://github.com/grafana/grafana/issues/new).
+The result is a log line that exists in storage but never appears in query results, with no error to explain why.
 
-Your feedback is always welcome.
+## 2. The reference fix
 
-## Further Reading
+The upstream fix removes the guard and keeps the check that rejects a range whose end comes before its start ([`pkg/bloomgateway/bloomgateway.go`](pkg/bloomgateway/bloomgateway.go)):
 
-- The original [design doc](https://docs.google.com/document/d/11tjK_lvp1-SVsFZjgOTr1vV3-q6vBAsZYIQ5ZeYBkyM/view) for Loki is a good source for discussion of the motivation and design decisions.
-- Callum Styan's March 2019 DevOpsDays Vancouver talk "[Grafana Loki: Log Aggregation for Incident Investigations][devopsdays19-talk]".
-- Grafana Labs blog post "[How We Designed Loki to Work Easily Both as Microservices and as Monoliths][architecture-blog]".
-- Tom Wilkie's early-2019 CNCF Paris/FOSDEM talk "[Grafana Loki: like Prometheus, but for logs][fosdem19-talk]" ([slides][fosdem19-slides], [video][fosdem19-video]).
-- David Kaltschmidt's KubeCon 2018 talk "[On the OSS Path to Full Observability with Grafana][kccna18-event]" ([slides][kccna18-slides], [video][kccna18-video]) on how Loki fits into a cloud-native environment.
-- Goutham Veeramachaneni's blog post "[Loki: Prometheus-inspired, open source logging for cloud natives](https://grafana.com/blog/2018/12/12/loki-prometheus-inspired-open-source-logging-for-cloud-natives/)" on details of the Loki architecture.
-- David Kaltschmidt's blog post "[Closer look at Grafana's user interface for Loki](https://grafana.com/blog/2019/01/02/closer-look-at-grafanas-user-interface-for-loki/)" on the ideas that went into the logging user interface.
-
-[devopsdays19-talk]: https://grafana.com/blog/2019/05/06/how-loki-correlates-metrics-and-logs-and-saves-you-money/
-[architecture-blog]: https://grafana.com/blog/2019/04/15/how-we-designed-loki-to-work-easily-both-as-microservices-and-as-monoliths/
-[fosdem19-talk]: https://fosdem.org/2019/schedule/event/loki_prometheus_for_logs/
-[fosdem19-slides]: https://speakerdeck.com/grafana/grafana-loki-like-prometheus-but-for-logs
-[fosdem19-video]: https://mirror.as35701.net/video.fosdem.org/2019/UB2.252A/loki_prometheus_for_logs.mp4
-[kccna18-event]: https://kccna18.sched.com/event/GrXC/on-the-oss-path-to-full-observability-with-grafana-david-kaltschmidt-grafana-labs
-[kccna18-slides]: https://speakerdeck.com/davkal/on-the-path-to-full-observability-with-oss-and-launch-of-loki
-[kccna18-video]: https://www.youtube.com/watch?v=U7C5SpRtK74&list=PLj6h78yzYM2PZf9eA7bhWnIh_mK1vyOfU&index=346
-
-## Contributing
-
-Refer to [CONTRIBUTING.md](CONTRIBUTING.md)
-
-### Building from source
-
-Loki can be run in a single host, no-dependencies mode using the following commands.
-
-You need an up-to-date version of [Go](https://go.dev/), we recommend using the version found in our [Makefile](https://github.com/grafana/loki/blob/main/Makefile)
-
-```bash
-# Checkout source code
-$ git clone https://github.com/grafana/loki
-$ cd loki
-
-# Build binary
-$ go build ./cmd/loki
-
-# Run executable
-$ ./loki -config.file=./cmd/loki/loki-local-config.yaml
+```diff
+@@ -220,13 +220,8 @@ func (g *Gateway) FilterChunkRefs(ctx context.Context, req *logproto.FilterChunk
+ 		sp.End()
+ 	}()
+ 
+-	// start time == end time --> empty response
+-	if req.From.Equal(req.Through) {
+-		stats.Status = labelSuccess
+-		return &logproto.FilterChunkRefResponse{
+-			ChunkRefs: []*logproto.GroupedChunkRefs{},
+-		}, nil
+-	}
++	// We must not shortcut requests with start time == end time, because there is a valid case when
++	// a chunk can contain a single log line which results in ref.From being equal to ref.Through.
+ 
+ 	// start time > end time --> error response
+ 	if req.Through.Before(req.From) {
 ```
 
-Alternatively, on Unix systems you can use `make` to build the binary, which adds additional arguments to the `go build` command.
+The upstream pull request also added local debugging configurations and a bloom inspection tool under `tools/bloom/filter-test/`. Neither is needed for the fix.
 
-```bash
-# Build binary
-$ make loki
+## 3. The task
 
-# Run executable
-$ ./cmd/loki/loki -config.file=./cmd/loki/loki-local-config.yaml
+| Field | Value |
+| --- | --- |
+| Instance | `mena-helix/grafana__loki__21237` |
+| Upstream | [grafana/loki#21237](https://github.com/grafana/loki/pull/21237) · *fix: Bloom index gateway skipping chunks with 1 log line* |
+| Base commit | [`26c9810354b09c183c129fd89d6e0a5d87c84b93`](https://github.com/grafana/loki/commit/26c9810354b09c183c129fd89d6e0a5d87c84b93) (24 March 2026) |
+| Language | Go 1.25 (module `github.com/grafana/loki/v3`) |
+| Where the defect lives | `pkg/bloomgateway/bloomgateway.go`, in `Gateway.FilterChunkRefs` |
+| Expected outcome | A request covering a single-line chunk returns that chunk, and every existing test in the package still passes |
+
+The defect sits in one file, but finding it is the hard part. It means following a query from the frontend through the index gateway to the bloom gateway, in a repository of more than 23,000 files, and recognising that a single-line chunk makes the time range zero-length.
+
+## 4. Verification
+
+We checked the snapshot and the fix on 1 December 2026.
+
+| Check | Result |
+| --- | :-: |
+| The snapshot matches `grafana/loki` at `26c9810` | ✅ |
+| The defect is present: `bloomgateway.go` is identical to the base commit | ✅ |
+| The package's existing tests pass on the snapshot | ✅ |
+| A regression test for a single-line chunk **fails** on the snapshot | ✅ |
+| The same test **passes** once the upstream fix is applied | ✅ |
+| The package's existing tests still pass with the fix | ✅ |
+
+**Snapshot integrity:** all 43 top-level entries were compared against the upstream tree at the base commit. Every file is byte-identical, with three expected differences: the task metadata in `.phoenix/`, this page (Loki's own README is kept as [`README.upstream.md`](README.upstream.md)), and two symbolic links that a plain file copy does not preserve (`.claude/skills` and `operator/website/node_modules`).
+
+**Reproducing the defect:** to confirm the defect independently, we wrote a regression test that sends the bloom gateway a request for one chunk whose `From` equals its `Through`. The tests ran with Go 1.25.14 (the `golang:1.25` image) and the vendored dependencies.
+
+<details>
+<summary><b>Regression test</b></summary>
+
+```go
+// A chunk that holds a single log line has From == Through. When a query covers
+// only that chunk, the index gateway sends the bloom gateway a request with
+// From == Through, and the chunk must still be returned (grafana/loki#21237).
+func TestBloomGateway_SingleLineChunkIsNotSkipped(t *testing.T) {
+	tenantID := "test"
+	cfg := Config{Enabled: true, WorkerConcurrency: 2, BlockQueryConcurrency: 2, MaxOutstandingPerTenant: 1024}
+
+	gw, err := New(cfg, newMockBloomStore(nil, nil, nil), log.NewNopLogger(), prometheus.NewRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), gw))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), gw))
+	})
+
+	ts := mktime("2023-10-03 10:00")
+	chunkRefs := []*logproto.ChunkRef{
+		{Fingerprint: 1000, UserID: tenantID, From: ts, Through: ts, Checksum: 1},
+	}
+	req := &logproto.FilterChunkRefRequest{From: ts, Through: ts, Refs: groupRefs(t, chunkRefs)}
+
+	res, err := gw.FilterChunkRefs(user.InjectOrgID(context.Background(), tenantID), req)
+	require.NoError(t, err)
+	require.Len(t, res.ChunkRefs, 1, "the single-line chunk was dropped")
+	require.Len(t, res.ChunkRefs[0].Refs, 1)
+}
 ```
 
-To run multiple Loki tenants locally, ensure that auth_enabled is set to true and provide a runtime config with any tenant specific overrides.
-```bash
-# Build binary
-$ make loki
+| Run | Result |
+| --- | --- |
+| Snapshot (before the fix) | `FAIL`: the response is empty, so the single-line chunk was dropped |
+| With the upstream fix | `PASS` |
 
-# Run executable
-./loki -config.file=./cmd/loki/loki-local-multi-tenant-config.yaml -runtime-config.file=./cmd/loki/loki-overrides.yaml
-```
+</details>
 
-To build Promtail on non-Linux platforms, use the following command:
+## 5. Working with the snapshot
 
-```bash
-$ go build ./clients/cmd/promtail
-```
-
-On Linux, Promtail requires the systemd headers to be installed if
-Journal support is enabled.
-To enable Journal support the go build tag flag `promtail_journal_enabled` should be passed
-
-With Journal support on Ubuntu, run with the following commands:
+The snapshot vendors its dependencies, so it builds and tests offline:
 
 ```bash
-$ sudo apt install -y libsystemd-dev
-$ go build --tags=promtail_journal_enabled ./clients/cmd/promtail
+go test -mod=vendor ./pkg/bloomgateway/    # the package that holds the defect
+make test                                  # the full unit-test suite
 ```
 
-With Journal support on CentOS, run with the following commands:
+Loki's own contributor guide for agents, [`AGENTS.md`](AGENTS.md), and its Go skill for coding assistants, [`.cursor/skills/go/SKILL.md`](.cursor/skills/go/SKILL.md), are part of the upstream tree and apply unchanged.
 
-```bash
-$ sudo yum install -y systemd-devel
-$ go build --tags=promtail_journal_enabled ./clients/cmd/promtail
+## 6. Repository layout
+
+```
+grafana-loki-21237/
+├── .phoenix/metadata.json     Task metadata: instance, base commit, title
+├── README.md                  This page
+├── README.upstream.md         Loki's own README, unchanged
+├── assets/                    Figure for this page (light and dark)
+├── pkg/                       Loki's packages
+│   └── bloomgateway/          Bloom gateway: where the defect lives
+├── cmd/                       Binaries: loki, logcli, and others
+├── clients/                   Log shipping clients
+├── operator/                  Kubernetes operator
+├── production/                Deployment configurations (Helm, Docker, and others)
+├── integration/               Integration tests
+├── docs/                      Loki documentation sources
+├── tools/                     Developer tools
+├── vendor/                    Vendored Go dependencies
+├── AGENTS.md                  Upstream development guide for agents
+└── LICENSE · LICENSING.md     AGPL-3.0, with Apache-2.0 folders listed in LICENSING.md
 ```
 
-Otherwise, to build Promtail without Journal support, run `go build`
-with CGO disabled:
+Grafana Loki is developed by Grafana Labs and licensed under AGPL-3.0, with some folders under Apache-2.0 (see [`LICENSING.md`](LICENSING.md)). The source is included unchanged for evaluation purposes.
 
-```bash
-$ CGO_ENABLED=0 go build ./clients/cmd/promtail
-```
+---
 
-## Adopters
+<div align="center">
 
-Please see [ADOPTERS.md](ADOPTERS.md) for some of the organizations using Loki today.
-If you would like to add your organization to the list, please open a PR to add it to the list.
+**MENADevs** · [hello@menadevs.io](mailto:hello@menadevs.io) · [www.menadevs.io](https://www.menadevs.io/)
 
-## License
-
-Grafana Loki is distributed under [AGPL-3.0-only](LICENSE). For Apache-2.0 exceptions, see [LICENSING.md](LICENSING.md).
+</div>
